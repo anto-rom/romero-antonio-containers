@@ -40,6 +40,28 @@ Registro cronológico de los comandos ejecutados, su finalidad y los resultados 
 | Diagnóstico | Prueba TCP a localhost:5432 | Verificar conectividad | Connection refused |
 | Diagnóstico | Prueba TCP a postgres:5432 | Verificar red interna | Conexión correcta |
 
+### Pruebas de conectividad ejecutadas
+
+Conexión al propio contenedor Airflow:
+
+```bash
+docker compose exec airflow python -c "import socket; socket.create_connection(('localhost', 5432), timeout=5); print('Conexion OK')"
+```
+
+Resultado: ConnectionRefusedError [Errno 111].
+
+Conexión mediante el nombre del servicio PostgreSQL:
+
+```bash
+docker compose exec airflow python -c "import socket; socket.create_connection(('postgres', 5432), timeout=5); print('Conexion OK')"
+```
+
+Resultado: Conexion OK.
+
+La comparación permitió identificar que el problema estaba
+en el direccionamiento entre contenedores y no en la
+disponibilidad de PostgreSQL.
+
 ## 4. Corrección del fallo
 
 | Fase | Comando o acción | Qué quería comprobar | Resultado observado |
@@ -132,8 +154,97 @@ No se ha utilizado el parámetro -v, ya que habría eliminado el volumen gestion
 
 ## 8. Construcción de imagen Docker
 
-Pendiente de ejecución.
+| Fase | Comando o acción | Qué quería comprobar | Resultado observado |
+|---|---|---|---|
+| Análisis | `cat Dockerfile` | Revisar instrucciones de construcción | Faltaban las dos instrucciones COPY |
+| Análisis | `cat .dockerignore` | Revisar contexto de construcción | Solo se incluyen el DAG y el CSV |
+| Análisis | `grep -nE 'csv\|/opt/airflow\|CSV_PATH' dags/etl_productos.py` | Identificar ruta del CSV | /opt/airflow/data/productos.csv |
+| Análisis | `docker compose exec airflow airflow config get-value core dags_folder` | Identificar ruta de los DAGs | /opt/airflow/dags |
+| Análisis | `docker inspect romero-antonio-contenedores-airflow-1 --format '{{json .Mounts}}'` | Identificar montajes locales | DAG y CSV mediante bind mounts |
+| Configuración | Añadir instrucciones COPY al Dockerfile | Incorporar código y datos a la imagen | Dockerfile completado |
+| Construcción | `docker build -t airflow-etl:1.0 .` | Construir imagen personalizada | Correcto, 1.7 segundos |
 
-## 9. Despliegue en Kubernetes
+### Decisiones técnicas
 
-Pendiente de ejecución.
+- Se mantiene la imagen oficial de Apache Airflow como base.
+- Se incorporan únicamente el DAG y el CSV necesarios.
+- Se utiliza COPY --chown=airflow:root para asignar la propiedad de los archivos.
+- Se utiliza .dockerignore para reducir el contexto de construcción y excluir archivos innecesarios.
+- Se asigna la etiqueta 1.0 para identificar la primera versión de la imagen.
+
+### Validación de la imagen
+
+| Comando o acción | Qué quería comprobar | Resultado observado |
+|---|---|---|
+| `docker image ls airflow-etl` | Confirmar existencia de la imagen | airflow-etl:1.0, ID 7fb07c332358 |
+| `docker history airflow-etl:1.0` | Inspeccionar capas de construcción | Dos nuevas capas COPY de 20.5 kB cada una |
+| `docker run --rm --entrypoint python airflow-etl:1.0 -c "from pathlib import Path; print('DAG:', Path('/opt/airflow/dags/etl_productos.py').is_file()); print('CSV:', Path('/opt/airflow/data/productos.csv').is_file())"` | Verificar existencia de los archivos sin bind mounts | DAG: True, CSV: True |
+| `docker run --rm --entrypoint python airflow-etl:1.0 -c "from pathlib import Path; print(Path('/opt/airflow/data/productos.csv').read_text())"` | Comprobar contenido del CSV | Tres productos originales |
+
+### Conclusión
+
+La imagen personalizada airflow-etl:1.0 incorpora correctamente el DAG y el CSV.
+
+Se ha verificado el contenido mediante contenedores temporales independientes, sin utilizar Docker Compose ni montajes locales.
+
+La imagen es portable respecto al código y los datos de entrada y puede distribuirse mediante un registro de imágenes. La ejecución completa sigue requiriendo PostgreSQL y la configuración correspondiente.
+
+## 9. Despliegue en Kubernetes con Minikube
+
+### Preparación del entorno
+
+| Comando | Qué quería comprobar | Resultado observado |
+|---|---|---|
+| `minikube status` | Estado inicial del clúster | Detenido |
+| `minikube start --driver=docker` | Arrancar el clúster local | Arranque correcto |
+| `kubectl config current-context` | Verificar contexto activo | minikube |
+| `kubectl get nodes -o wide` | Comprobar disponibilidad del nodo | Ready |
+| `kubectl get deployments,pods,services` | Inspeccionar recursos existentes | Sin despliegues previos en default |
+| `minikube image load airflow-etl:1.0` | Cargar la imagen personalizada | Carga correcta |
+| `minikube image ls` | Verificar disponibilidad de la imagen | airflow-etl:1.0 disponible |
+
+### Creación y validación del Deployment
+
+| Comando | Qué quería comprobar | Resultado observado |
+|---|---|---|
+| `kubectl apply --dry-run=server -f k8s/airflow-deployment.yaml` | Validar el manifiesto YAML | Validación correcta |
+| `kubectl apply -f k8s/airflow-deployment.yaml` | Crear el Deployment | Deployment creado |
+| `kubectl get deployments` | Comprobar estado del despliegue | Inicialmente 0/1 durante el arranque |
+| `kubectl get replicasets` | Verificar gestión de réplicas | Una réplica disponible |
+| `kubectl get pods -o wide` | Comprobar estado del Pod | Running, 1/1, 0 reinicios |
+| `kubectl rollout status deployment/airflow-etl --timeout=300s` | Confirmar despliegue satisfactorio | Successfully rolled out |
+| `kubectl logs deployment/airflow-etl --tail=80` | Revisar inicialización de Airflow | Inicialización correcta, advertencias no bloqueantes |
+| `kubectl get deployments,replicasets,pods` | Verificar estado final de los recursos | Todos los recursos disponibles |
+
+### Acceso y validación de Airflow
+
+| Comando o acción | Qué quería comprobar | Resultado observado |
+|---|---|---|
+| `kubectl exec deployment/airflow-etl -- airflow dags list` | Verificar reconocimiento del DAG | etl_productos registrado |
+| `kubectl port-forward deployment/airflow-etl 8083:8080` | Habilitar acceso local al Pod | Túnel establecido correctamente |
+| Acceso a http://localhost:8083 | Verificar interfaz web | Airflow accesible |
+| Inspección visual del DAG | Comprobar tareas y ejecuciones | Tres tareas reconocidas y cero ejecuciones |
+| Ctrl+C | Cerrar el túnel | Fin del port-forward |
+
+### Retirada del Deployment
+
+| Comando | Qué quería comprobar | Resultado observado |
+|---|---|---|
+| `kubectl delete -f k8s/airflow-deployment.yaml` | Eliminar el Deployment | Eliminado correctamente |
+| `kubectl get deployments,replicasets,pods` | Verificar eliminación de recursos | No resources found in default namespace |
+| `minikube image ls` | Comprobar conservación de la imagen | airflow-etl:1.0 sigue disponible |
+
+### Conclusión
+
+Se ha desplegado correctamente la imagen personalizada de Airflow
+en un clúster local de Kubernetes mediante Minikube.
+
+Se ha comprobado la disponibilidad del Deployment, la creación
+automática del ReplicaSet y del Pod, el reconocimiento del DAG
+y el acceso a la interfaz mediante port-forward.
+
+No se ha ejecutado la ETL en Kubernetes, respetando el alcance
+establecido en las instrucciones del ejercicio.
+
+Finalmente, se ha eliminado el Deployment y sus recursos asociados,
+conservando la imagen personalizada en Minikube.
