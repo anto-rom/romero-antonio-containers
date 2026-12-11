@@ -71,11 +71,64 @@ Registro cronológico de los comandos ejecutados, su finalidad y los resultados 
 
 ## 6. Prueba de idempotencia
 
-Pendiente de ejecución.
+
+| Fase | Comando o acción | Qué quería comprobar | Resultado observado |
+|---|---|---|---|
+| Idempotencia | Segunda ejecución exitosa del DAG | Comportamiento ante datos repetidos | 3 registros adicionales |
+| Validación | `docker compose exec postgres psql -U airflow -d datos -c "SELECT id, nombre, precio_con_iva FROM productos ORDER BY id;"` | Inspeccionar registros | 6 registros |
+| Validación | `docker compose exec postgres psql -U airflow -d datos -c "SELECT COUNT(*) AS total_productos FROM productos;"` | Comprobar número de registros | 6 registros |
+| Duplicados | `docker compose exec postgres psql -U airflow -d datos -c "SELECT nombre, COUNT(*) AS apariciones FROM productos GROUP BY nombre HAVING COUNT(*) > 1 ORDER BY nombre;"` | Identificar duplicados | 3 productos con 2 apariciones cada uno |
+
+### Resultados
+
+| Indicador | Primera ejecución | Segunda ejecución |
+|---|---:|---:|
+| Registros totales | 3 | 6 |
+| Productos distintos | 3 | 3 |
+| Registros redundantes | 0 | 3 |
+
+### Conclusión
+
+El pipeline no es idempotente. Cada ejecución inserta nuevamente los registros del CSV sin comprobar su existencia previa.
+
+En un entorno productivo, este comportamiento podría generar problemas de calidad de datos, duplicidades y resultados incorrectos en los análisis posteriores.
+
+Una posible mejora sería implementar una clave de negocio y una estrategia UPSERT. Se mantiene el comportamiento original para demostrar el resultado de la prueba.
 
 ## 7. Prueba de persistencia
 
-Pendiente de ejecución.
+| Fase | Comando o acción | Qué quería comprobar | Resultado observado |
+|---|---|---|---|
+| Persistencia | `docker volume ls` | Identificar volúmenes existentes | postgres_data disponible |
+| Persistencia | `docker volume inspect romero-antonio-contenedores_postgres_data` | Inspeccionar características del volumen | Driver local y almacenamiento persistente |
+| Persistencia | `docker inspect romero-antonio-contenedores-postgres-1 --format '{{json .Mounts}}'` | Identificar puntos de montaje | Bind mount de inicialización y volumen persistente |
+| Eliminación | `docker compose down` | Eliminar contenedores y red | Ambos contenedores y red eliminados |
+| Verificación | `docker compose ps -a` | Confirmar eliminación | No existen contenedores del proyecto |
+| Verificación | `docker volume ls` | Comprobar conservación del volumen | postgres_data sigue disponible |
+| Recuperación | `docker compose up -d` | Recrear infraestructura | Ambos contenedores recreados |
+| Verificación | `docker compose ps -a` | Comprobar estado | PostgreSQL healthy y Airflow Up |
+| Validación | `docker compose exec postgres psql -U airflow -d datos -c "SELECT COUNT(*) AS total_productos FROM productos;"` | Comprobar persistencia | 6 registros |
+| Validación | `docker compose exec postgres psql -U airflow -d datos -c "SELECT id, nombre, precio_con_iva FROM productos ORDER BY id;"` | Verificar integridad de los datos | Los seis registros permanecen intactos |
+
+### Resultados
+
+| Indicador | Antes de eliminar | Después de recrear |
+|---|---:|---:|
+| Contenedores activos | 2 | 2 |
+| Volumen persistente | 1 | 1 |
+| Registros almacenados | 6 | 6 |
+| Productos distintos | 3 | 3 |
+| Registros perdidos | 0 | 0 |
+
+### Conclusión
+
+La prueba demuestra que el ciclo de vida de los datos es independiente del ciclo de vida de los contenedores.
+
+El volumen postgres_data permanece disponible después de ejecutar docker compose down y vuelve a montarse cuando se recrean los contenedores.
+
+Los seis registros conservan sus identificadores, nombres y precios originales sin necesidad de ejecutar nuevamente el DAG.
+
+No se ha utilizado el parámetro -v, ya que habría eliminado el volumen gestionado por Docker Compose.
 
 ## 8. Construcción de imagen Docker
 
